@@ -1,0 +1,196 @@
+# TianTan Brain Metastases MDT Agent — V9 LangGraph 协作协议
+
+> **版本**: v9.0.0-beta.3
+> **更新**: 2026-06-03
+> **宣言**: *"Separating Latent Judgment from Deterministic Logic."*
+
+本 worktree 是 `v9-langgraph-refactor` 分支。当前目标是把脑转移 MDT Agent 稳定迁移到 **LangGraph 状态机**：临床判断由 SA 与 Orchestrator 完成，证据回放、结构校验、引用回填、状态合并和安全兜底由确定性 Python 完成。
+
+核心架构标准是 **Thin Harness, Fat Skills**：runtime 不应把临床工作流藏在代码里；Skill 必须告诉 Agent 如何查阅指南、OncoKB、PubMed、药品标签、本地证据库，如何失败修复，如何写可审计的 `CitedClaim`。
+
+---
+
+## 1. 当前主线
+
+- **默认入口**:
+  ```bash
+  PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python core/v9_orchestrator_graph.py
+  ```
+- **测试入口**:
+  ```bash
+  PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q tests/unit nodes/*/tests/unit skills_orchestrator/triage_skill/tests/unit skills_sa/*/tests/unit
+  ```
+- **旧入口**: `interactive_main.py` 已归档到 `archive/v8_legacy/runtime/interactive_main.py`，不得作为 V9 runtime 使用。
+- **旧文档/脚本**: v5-v8 文档在 `docs/archive/v8_legacy/`，旧维护脚本在 `archive/v8_legacy/scripts/`。
+- **GitHub CLI**: `gh` 不是 runtime 前提。需要创建 PR 时才依赖 `gh`；普通 push 可使用 git CLI。
+- **当前评估输入**: 默认使用 `patient_input/demo_set_a_field_packets/` 与 `patient_input/demo_set_b_field_packets/`。旧 `patient_input/demo_set_a/` 和 `patient_input/demo_set_b，0402/` 仅作历史对照，不应作为新评估默认输入。
+
+## 2. 核心原则
+
+- **Clinical Logic First**: 技术实现必须贴合脑转移 MDT 决策路径。报告应给医生提供多方案、条件、风险、监测和证据，而不是过早拍板。
+- **Traceability**: 治疗、剂量、禁忌、监测、分子等级、预后评分和影像事实必须通过 `CitedClaim`、patient-record fact 或等价结构追溯到来源。
+- **Safety as Invariant**: 真正不可放行的安全规则是硬门；普通证据不足、引用不足、覆盖不足应进入 Orchestrator 仲裁和 SA/报告修订，而不是直接终止。
+- **Latent vs Deterministic**: LLM 负责临床特征提取、证据选择、冲突综合和报告行文；Python 负责路由、状态合并、工具执行、结构校验、引用回填、审计和兜底。
+- **No Legacy Harness Coupling**: V9 runtime 不得 import `interactive_main.py`，不得依赖 `active_run_dir.txt` 或 v8 run_dir 聚合链路。
+- **Formatter Is Not Clinician**: Markdown formatter 只能渲染结构化输出，不能新增治疗意图、预后分数、中位 OS、方案优先级或临床解释。
+
+## 3. V9 架构组件
+
+### 3.1 State-Centric Graph
+
+- **文件**: `core/v9_state.py`, `core/v9_orchestrator_graph.py`
+- **机制**: `MDTState` 是单一事实来源。
+- **Reducer 规则**:
+  - `messages` 使用 `add_messages`。
+  - 追加型 list channel 可以使用 `operator.add`。
+  - dict channel 必须使用显式 merge reducer，例如 `merge_dict_state`。
+  - 禁止把 dict channel 交给 `operator.add`；这会在并行写入时触发 `TypeError: unsupported operand type(s) for +: 'dict' and 'dict'`。
+
+### 3.2 Deterministic Triage
+
+- **文件**: `skills_orchestrator/triage_skill/`, `schemas/v9_triage_schema.py`
+- **机制**: LLM 只提取 `TriageIndicators`；`triage_resolver.py` 负责确定性映射到专科 SA。
+
+### 3.3 Specialist Registry
+
+- **文件**: `core/sa_configs.py`, `skills_sa/*_sa/SKILL.md`
+- **机制**: 每个专科 SA 的 system prompt 来自 `skills_sa/*_sa/SKILL.md`，不再来自 `agents/*_prompt.py`。
+- **原则**: SA Skill 必须足够厚，包含任务流程、工具参数、查询失败修复、证据密度要求、CitedClaim 输出规范。
+
+### 3.4 Orchestrator Review
+
+- **文件**: `core/v9_orchestrator_graph.py`, `skills/universal_bm_mdt_skill/SKILL.md`
+- **机制**: `node_orchestrator_review` 是单次 `with_structured_output(MDTFinalReport)` 调用，不封装为 deep agent。
+- **职责**: Orchestrator 是 MDT 主席，负责综合 SA 输出、处理冲突、决定报告是否足够、生成多方案治疗路径和最终结构化 JSON。
+- **权限**: 证据覆盖扫描、inline citation audit、Gate 1 失败等非崩溃问题应先交 Orchestrator 仲裁；代码层只做兜底，防止无限消耗或结构崩溃。
+
+### 3.5 Citation Map 与物理溯源
+
+- **输入端**: Python 将上游 SA 正引用映射为 `[REF-X]`，并在 Orchestrator context 中提供 REF 到完整 citation 的对照。
+- **推理端**: Orchestrator 可以在正文和 `treatment_options.evidence_citation_ids` 中使用 `[REF-X]`，不需要手工复制长 provenance。
+- **输出端**: Python 后处理必须把 `[REF-X]` 替换为可读 citation label，并把上游 SA 的 `tool_name`、`tool_args_json`、`source_core_summary`、`source_agent`、`evidence_level` 深拷贝回最终 `claim_citations`。
+- **不变量**: 最终 JSON 不应保留只有 `[REF-X]` 的临时 citation；最终 Markdown 正文不应残留 `[REF-X]`。
+- **审计**: Inline citation audit 检查正文可见引用是否能在最终 `claim_citations` 中找到可回放 provenance。
+
+### 3.6 Disease-Specific Prognosis
+
+- **文件**: `skills/prognostic_scoring_skill/scripts/calculate_ds_gpa.py`
+- **机制**: deterministic prognostic context 只提供模型适用性、所需变量、缺失变量和可计算分值；最终 Module 7 行文必须由 Orchestrator 写入 `prognostic_assessment`。
+- **范围**: 支持 NSCLC、SCLC、breast、melanoma、GI、RCC 等脑转移疾病特异 GPA 思路。不能把所有患者套入 Lung DS-GPA。
+- **缺失处理**: 缺 KPS/ECOG、年龄、脑转移数、颅外转移、分子亚型等关键变量时，应明确“无法可靠计算”，不得编造分值或中位生存期。
+
+### 3.7 Patient Identity 与独立病例评估
+
+- **当前模式**: 评估集中每个 Excel `id` 都是独立一次访问。不要按 `住院号` 合并，不要根据重复住院号推断 V1/V2/V3 序贯关系。
+- **机制**: 运行时从 `--file` 和病历文本推断 `patient_id`、`patient_source_file`；`patient_visit_label` 默认是 `independent_case`，只是兼容字段名，不代表序贯 visit。
+- **输出**: 患者身份元数据应写入最终 JSON/Markdown，便于医生核验病例来源。
+- **索引**: `patient_session_index.json` 是遗留 opt-in 审计索引，默认不写入，也不得用于当前评估的 longitudinal context 注入。
+
+## 4. 关键文件索引
+
+| 文件/目录 | 角色 | 修改风险 |
+|---|---|---|
+| `core/v9_orchestrator_graph.py` | V9 LangGraph 主编排、Orchestrator review、failure arbitration、citation post-processing | 极高 |
+| `core/v9_state.py` | 全局状态、reducers、trace 字段 | 高 |
+| `core/sa_configs.py` | SA 注册表与工具/skill 暴露 | 高 |
+| `schemas/v6_expert_schemas.py` | SA 输出与最终报告核心 schema | 高 |
+| `skills_sa/` | V9 专科 prompt、契约、测试 | 中高 |
+| `skills/universal_bm_mdt_skill/` | Orchestrator 总报告 Skill 与 Markdown renderer | 高 |
+| `skills/prognostic_scoring_skill/` | 预后评分适用性工具 | 中高 |
+| `skills/molecular_evidence_tools/` | OncoKB、PubMed、drug label、ClinicalTrials 等工具 wrapper | 高 |
+| `skills/oncokb_query_skill/reference/` | OncoKB 官方 API 文档与本地 wrapper 说明 | 中高 |
+| `nodes/` | 独立 graph node 规格与测试 | 中高 |
+| `tools/cross_agent_validator.py` | 跨 SA 一致性校验 | 中 |
+| `tools/conflict_calculator.py` | KDP 统计冲突量化 | 中 |
+| `scripts/query_session_state.py` | SQLite graph state 导出 | 中 |
+| `scripts/dump_sa_trace.py` | SA deepagent trace 导出 | 中 |
+| `workspace/traces/` | 本地运行产物，默认不作为代码变更提交 | 低 |
+
+## 5. Skill 标准
+
+### 5.1 Fat Skill Required
+
+所有面向 Agent 的 Skill 至少应写清：
+
+- **临床执行流程**: 如何读病历、提取决策变量、组织推理、生成首选/备选/应急方案。
+- **工具契约**: 何时调用工具、参数如何填、返回字段如何解释、空返回不能推出什么结论。
+- **外部 API 说明**: OncoKB、PubMed、DailyMed/openFDA、ClinicalTrials 等必须提供本地 reference 或官方文档摘录。
+- **失败修复路径**: 查询失败、多关键词不同时命中、OncoKB 无 therapy_options、PubMed 检索太宽/太窄时，Agent 应如何调整。
+- **证据输出**: 关键结论必须进入 `claim_citations`，并附 `source_core_summary`。
+- **临床安全细节**: 药物推荐不仅要写疗效，还要写禁忌、肝肾功能、血液学、相互作用、围手术期和监测频率。
+
+### 5.2 Agent 不需要背架构哲学
+
+Skill 不应反复告诉 Agent “latent vs deterministic” 的哲学。Agent 需要知道的是：当前临床任务怎么做、工具怎么用、失败怎么修、输出怎么写。架构边界由 runtime 和工具设计保证。
+
+### 5.3 OncoKB 使用约定
+
+- V9 runtime 走 `skills/molecular_evidence_tools/scripts/api_tools.py::oncokb_query_skill`，base URL 为 `https://www.oncokb.org/api/v1`。
+- Mutation 查询核心参数是 `hugoSymbol`、`alteration`、`tumorType`；`tumorType` 应使用临床肿瘤类型或 OncoTree code/name/main type。
+- `nsclc_oncogene`、`cns_general`、`colorectal` 等是本地 `search_evidence` 的 `tumor_context`，不是 OncoKB `tumorType`。
+- 如果返回 success 但无 level/therapy options，Agent 必须查看 `attempted_queries`，必要时用 `endpoint_hint`、`alteration_candidates`、`tumor_type_candidates`、`reference_genome` 修复查询。
+
+### 5.4 Clinical Evidence Retrieval 使用约定
+
+- 本地指南检索使用 `list_evidence_corpora()`、`search_evidence(query, corpus_id, max_results)`、`fetch_evidence_passage(corpus_id,start_line,end_line)` 三个 Agent-facing 工具。
+- `list_evidence_corpora()` 是受控 `ls`；Agent 先看可用指南和 review corpus，再按临床问题选择 `corpus_id`。
+- `search_evidence` 是受控 `grep`，不再按 `intent=pk_data/trial_efficacy/gene_variant` 拦截到 PubMed/OncoKB；指南里可以查基因、用药、PK、trial 或安全相关文字。
+- `fetch_evidence_passage` 是受控 `sed -n`，每次最多返回 100 行物理文本，用于扩展上下文和生成可审计引用。
+- 按 SWE-agent ACI 思路，`search_evidence` 如果命中超过 50 个唯一窗口，会返回 `stop.reason="too_many_hits"`；这不是失败，Agent 应缩窄 query 或换更具体的 corpus。
+- 不要恢复按 `tumor_context` 自动推断 corpus 的新逻辑；旧调用形态只为 citation replay 和兼容测试保留。
+
+## 6. Legacy 边界
+
+- `agents/` 已归档到 `archive/v8_legacy/agents/`。
+- `skills/mdt_harness_workflow_skill/` 和 `skills/_agent_sources/orchestrator/mdt-harness-workflow/` 已归档到 `archive/v8_legacy/skills/`。
+- `tools/aggregate_*.py` 和 `tools/audit_sampler.py` 已归档到 `archive/v8_legacy/tools/`。V9 优先通过 state、node 输出和 SQLite/checkpointer trace 获取数据。
+- `utils/run_dir.py`, `utils/subagent_full_logging.py`, `core/budget_enforcement_middleware.py` 已归档到 `archive/v8_legacy/`。V9 新功能不应恢复这些依赖。
+
+## 7. 开发红线
+
+1. 不要恢复根目录旧 `interactive_main.py`。
+2. 不要从 V9 runtime import `interactive_main.py` 或旧 `agents/*_prompt.py`。
+3. 不要把确定性路由、结构校验、安全不变量交给 LLM 自由发挥。
+4. 不要让 formatter 生成临床判断。
+5. 不要在病历未提供时硬填 KPS、治疗线、进展状态、病灶数量、最大径或中位 OS。
+6. 不要把普通证据缺口设计成一键停机；优先交 Orchestrator 判断、修订或带警示放行。
+7. 不要提交 `workspace/traces/` 的临时运行产物，除非明确要保存某个审计样例。
+
+## 8. 推荐验证命令
+
+修改 graph/state/schema/formatter/prognosis 后至少运行：
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python -m pytest -q \
+  nodes/node_orchestrator_review/tests/unit/test_node_orchestrator_review.py \
+  skills/universal_bm_mdt_skill/tests/test_format_report.py \
+  tests/unit/test_v9_state.py \
+  skills/prognostic_scoring_skill/tests/test_calculate_ds_gpa.py
+```
+
+修改 runtime 入口或完整流程后，再跑目标病例：
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python core/v9_orchestrator_graph.py -f patient_input/demo_set_a_field_packets/case_Case8_patient_demo_001_input.txt
+```
+
+批量跑当前 leakage-controlled field packets 时先 dry-run：
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_a_field_packets
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/run_field_packet_batch.py --input-dir patient_input/demo_set_b_field_packets
+```
+
+确认列表后再加 `--execute`。运行日志写入 `workspace/traces/batch_runs/`。
+
+需要核查完整 state：
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/query_session_state.py --session <session_id>
+```
+
+需要核查某个 SA 内部行为：
+
+```bash
+PYTHONPATH=. /opt/anaconda3/envs/tiantan_mac/bin/python scripts/dump_sa_trace.py --agent <agent_name> --session <session_id>
+```
